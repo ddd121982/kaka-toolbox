@@ -194,7 +194,7 @@ def priceai_loop():
                 log("price-alert", f"GPT试用号无风险最低 ¥{best['price']} 库存{best['stock']} {best['desc']}")
         except Exception as e:
             log("priceai-err", type(e).__name__)
-        time.sleep(1800)
+        time.sleep(600)
 
 PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
