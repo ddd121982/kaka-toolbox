@@ -13,7 +13,7 @@ TARGETS = [
     {"name": "make.fun", "url": "https://make.fun"},
     {"name": "GitHub", "url": "https://github.com/ddd121982"},
 ]
-state = {"started": datetime.now(CST).isoformat(timespec="seconds"), "checks": {}, "hooks": [], "hot": [], "hot_seen": {}}
+state = {"started": datetime.now(CST).isoformat(timespec="seconds"), "checks": {}, "hooks": [], "hot": [], "hot_seen": {}, "weather": {}, "funds": {}, "makefun": [], "github": []}
 lock = threading.Lock()
 
 def log(kind, msg):
@@ -78,6 +78,95 @@ def hot_loop():
             log("hot-err", type(e).__name__)
         time.sleep(1800)
 
+
+def fetch_json(url, headers=None):
+    last = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=headers or {"User-Agent": "kaka-toolbox/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode("utf-8", "replace"))
+        except Exception as e:
+            last = e; time.sleep(2 * (attempt + 1))
+    raise last
+
+def weather_loop():
+    cities = [("广州", 23.13, 113.26), ("佛山", 23.02, 113.12), ("郑州", 34.75, 113.62),
+              ("济南", 36.65, 116.99), ("成都", 30.57, 104.07), ("南京", 32.06, 118.80)]
+    while True:
+        out = {}
+        for name, lat, lon in cities:
+            try:
+                d = fetch_json(f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                               "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"
+                               "&timezone=Asia%2FShanghai&forecast_days=4")["daily"]
+                out[name] = [{"date": d["time"][i], "max": d["temperature_2m_max"][i],
+                              "min": d["temperature_2m_min"][i], "rain%": d["precipitation_probability_max"][i],
+                              "code": d["weather_code"][i]} for i in range(len(d["time"]))]
+            except Exception as e:
+                out[name] = {"err": type(e).__name__}
+        with lock:
+            state["weather"] = out; state["weather_at"] = datetime.now(CST).isoformat(timespec="seconds")
+        time.sleep(3600)
+
+FUNDS = [("017641", "摩根标普500"), ("020602", "红利低波"), ("110037", "易方达纯债"), ("519697", "交银优势行业")]
+def fund_loop():
+    while True:
+        out = {}
+        for code, name in FUNDS:
+            try:
+                d = fetch_json(f"https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex=1&pageSize=1",
+                               {"User-Agent": "Mozilla/5.0", "Referer": "https://fundf10.eastmoney.com/"})
+                row = d["Data"]["LSJZList"][0]
+                out[code] = {"name": name, "date": row["FSRQ"], "nav": row["DWJZ"], "chg%": row["JZZZL"]}
+            except Exception as e:
+                out[code] = {"name": name, "err": type(e).__name__}
+        with lock:
+            state["funds"] = out; state["funds_at"] = datetime.now(CST).isoformat(timespec="seconds")
+        time.sleep(21600)
+
+def makefun_loop():
+    seen = set()
+    while True:
+        try:
+            d = fetch_json("https://make.fun/api/competitions?status=open&limit=200")
+            items = d.get("items", d if isinstance(d, list) else [])
+            free = []
+            for it in items:
+                fee = it.get("entryFeeUsd")
+                if fee not in (None, 0, 0.0):
+                    continue
+                if (it.get("deadline") or "") < datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"):
+                    continue
+                free.append({"title": it.get("title"), "reward": it.get("rewardAmount"),
+                             "deadline": it.get("deadline"), "subs": it.get("submissionCount"),
+                             "url": "https://make.fun" + (it.get("url") or "")})
+                if it.get("id") and it["id"] not in seen:
+                    if seen:
+                        log("makefun-new", f"{it.get('title')} ${it.get('rewardAmount')}")
+                    seen.add(it["id"])
+            free.sort(key=lambda x: -(x["reward"] or 0))
+            with lock:
+                state["makefun"] = free[:20]; state["makefun_at"] = datetime.now(CST).isoformat(timespec="seconds")
+        except Exception as e:
+            log("makefun-err", type(e).__name__)
+        time.sleep(1800)
+
+def github_loop():
+    while True:
+        try:
+            since = (datetime.now(CST) - timedelta(days=7)).strftime("%Y-%m-%d")
+            d = fetch_json(f"https://api.github.com/search/repositories?q=muse+created:>{since}&sort=stars&order=desc&per_page=10",
+                           {"User-Agent": "kaka-toolbox", "Accept": "application/vnd.github+json"})
+            items = [{"name": r["full_name"], "stars": r["stargazers_count"],
+                      "desc": (r.get("description") or "")[:120], "url": r["html_url"],
+                      "created": r["created_at"][:10]} for r in d.get("items", [])]
+            with lock:
+                state["github"] = items; state["github_at"] = datetime.now(CST).isoformat(timespec="seconds")
+        except Exception as e:
+            log("github-err", type(e).__name__)
+        time.sleep(21600)
+
 PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>卡卡工具箱</title>
@@ -92,6 +181,10 @@ for(const c of Object.values(d.checks)){h+='<div class=card><b>'+c.name+'</b> '+
 (c.ok?'<span class=ok>● 在线</span>':'<span class=bad>● 异常</span>')+
 '<br><small>'+c.url+' · '+(c.code||c.err||'')+' · '+c.ms+'ms · '+c.at+'</small></div>'}
 h+='<div class=card><b>🔥 头条热榜</b> <small>'+(d.hot_at||'')+' 每30分钟更新</small><br>'+(d.hot||[]).slice(0,20).map(x=>'<small>'+x.rank+'. <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.title+'</a></small>').join('<br>')+'</div>';
+h+='<div class=card><b>🌦 天气哨兵</b> <small>'+(d.weather_at||'')+'</small><br>'+Object.entries(d.weather||{}).map(([c,v])=>'<small>'+c+': '+(Array.isArray(v)?v.map(x=>x.date.slice(5)+' '+x.min+'~'+x.max+'℃ 雨'+x['rain%']+'%').join(' · '):'查不到')+'</small>').join('<br>')+'</div>';
+h+='<div class=card><b>📈 基金净值</b> <small>'+(d.funds_at||'')+'</small><br>'+Object.entries(d.funds||{}).map(([c,v])=>'<small>'+v.name+' '+c+': '+(v.nav?v.nav+' ('+v['chg%']+'%, '+v.date+')':'查不到')+'</small>').join('<br>')+'</div>';
+h+='<div class=card><b>💰 make.fun 免费任务</b> <small>'+(d.makefun_at||'')+'</small><br>'+(d.makefun||[]).slice(0,10).map(x=>'<small>$'+x.reward+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.title+'</a> · '+x.subs+'交 · 截止'+(x.deadline||'').slice(0,10)+'</small>').join('<br>')+'</div>';
+h+='<div class=card><b>🐙 GitHub Muse 新项目(7天)</b> <small>'+(d.github_at||'')+'</small><br>'+(d.github||[]).map(x=>'<small>★'+x.stars+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.name+'</a> '+x.desc+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>最近事件</b><br>'+(d.hooks.slice(-10).reverse().map(x=>'<small>'+x.t+' ['+x.kind+'] '+x.msg+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 document.getElementById('app').innerHTML=h}
 load();setInterval(load,30000)
@@ -129,6 +222,10 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     threading.Thread(target=monitor_loop, daemon=True).start()
     threading.Thread(target=hot_loop, daemon=True).start()
+    threading.Thread(target=github_loop, daemon=True).start()
+    threading.Thread(target=makefun_loop, daemon=True).start()
+    threading.Thread(target=fund_loop, daemon=True).start()
+    threading.Thread(target=weather_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "3001"))
     log("boot", f"toolbox started on {port}")
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
