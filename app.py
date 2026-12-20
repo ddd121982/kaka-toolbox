@@ -1,4 +1,4 @@
-import json, os, threading, time, urllib.request, urllib.error
+import json, os, re, threading, time, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone, timedelta
 
@@ -13,7 +13,7 @@ TARGETS = [
     {"name": "make.fun", "url": "https://make.fun"},
     {"name": "GitHub", "url": "https://github.com/ddd121982"},
 ]
-state = {"started": datetime.now(CST).isoformat(timespec="seconds"), "checks": {}, "hooks": [], "hot": [], "hot_seen": {}, "weather": {}, "funds": {}, "makefun": [], "github": []}
+state = {"started": datetime.now(CST).isoformat(timespec="seconds"), "checks": {}, "hooks": [], "hot": [], "hot_seen": {}, "weather": {}, "funds": {}, "makefun": [], "github": [], "priceai": {}}
 lock = threading.Lock()
 
 def log(kind, msg):
@@ -167,6 +167,35 @@ def github_loop():
             log("github-err", type(e).__name__)
         time.sleep(21600)
 
+
+import html as _html
+def priceai_loop():
+    url = "https://priceai.cc/products/chatgpt-plus"
+    while True:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                page = r.read().decode("utf-8", "replace")
+            text = re.sub(r"<script.*?</script>", "", page, flags=re.S)
+            text = _html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)))
+            offers = []
+            for row in re.split(r"(?=有货 库存 \d+ )", text)[1:]:
+                m = re.match(r"有货 库存 (\d+) (.*?) ¥([\d.]+)", row)
+                if not m: continue
+                if "商品风险" in row.split("前往购买")[0]: continue
+                offers.append({"price": float(m.group(3)), "stock": int(m.group(1)),
+                               "desc": m.group(2)[-90:]})
+            offers.sort(key=lambda x: x["price"])
+            best = offers[0] if offers else None
+            with lock:
+                state["priceai"] = {"at": datetime.now(CST).isoformat(timespec="seconds"),
+                                    "best": best, "top": offers[:5], "target": 6.0}
+            if best and best["price"] <= 6.0:
+                log("price-alert", f"GPT试用号无风险最低 ¥{best['price']} 库存{best['stock']} {best['desc']}")
+        except Exception as e:
+            log("priceai-err", type(e).__name__)
+        time.sleep(1800)
+
 PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>卡卡工具箱</title>
@@ -185,6 +214,7 @@ h+='<div class=card><b>🌦 天气哨兵</b> <small>'+(d.weather_at||'')+'</smal
 h+='<div class=card><b>📈 基金净值</b> <small>'+(d.funds_at||'')+'</small><br>'+Object.entries(d.funds||{}).map(([c,v])=>'<small>'+v.name+' '+c+': '+(v.nav?v.nav+' ('+v['chg%']+'%, '+v.date+')':'查不到')+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>💰 make.fun 免费任务</b> <small>'+(d.makefun_at||'')+'</small><br>'+(d.makefun||[]).slice(0,10).map(x=>'<small>$'+x.reward+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.title+'</a> · '+x.subs+'交 · 截止'+(x.deadline||'').slice(0,10)+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>🐙 GitHub Muse 新项目(7天)</b> <small>'+(d.github_at||'')+'</small><br>'+(d.github||[]).map(x=>'<small>★'+x.stars+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.name+'</a> '+x.desc+'</small>').join('<br>')+'</div>';
+h+='<div class=card><b>🏷 GPT试用号盯价</b> <small>'+((d.priceai||{}).at||'')+' 目标≤¥6 已排除商品风险</small><br>'+(((d.priceai||{}).top||[]).map(x=>'<small>¥'+x.price+' 库存'+x.stock+' '+x.desc+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 h+='<div class=card><b>最近事件</b><br>'+(d.hooks.slice(-10).reverse().map(x=>'<small>'+x.t+' ['+x.kind+'] '+x.msg+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 document.getElementById('app').innerHTML=h}
 load();setInterval(load,30000)
@@ -223,6 +253,7 @@ if __name__ == "__main__":
     threading.Thread(target=monitor_loop, daemon=True).start()
     threading.Thread(target=hot_loop, daemon=True).start()
     threading.Thread(target=github_loop, daemon=True).start()
+    threading.Thread(target=priceai_loop, daemon=True).start()
     threading.Thread(target=makefun_loop, daemon=True).start()
     threading.Thread(target=fund_loop, daemon=True).start()
     threading.Thread(target=weather_loop, daemon=True).start()
