@@ -13,7 +13,7 @@ TARGETS = [
     {"name": "make.fun", "url": "https://make.fun"},
     {"name": "GitHub", "url": "https://github.com/ddd121982"},
 ]
-state = {"started": datetime.now(CST).isoformat(timespec="seconds"), "checks": {}, "hooks": []}
+state = {"started": datetime.now(CST).isoformat(timespec="seconds"), "checks": {}, "hooks": [], "hot": [], "hot_seen": {}}
 lock = threading.Lock()
 
 def log(kind, msg):
@@ -51,6 +51,33 @@ def monitor_loop():
                 log("recover", f"{t['name']} 恢复了")
         time.sleep(300)
 
+
+HOT_URL = "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"
+def hot_loop():
+    while True:
+        try:
+            req = urllib.request.Request(HOT_URL, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.loads(r.read().decode("utf-8", "replace")).get("data", [])
+            now = datetime.now(CST).isoformat(timespec="seconds")
+            items = []
+            for i, d in enumerate(data[:50]):
+                title = d.get("Title", "").strip()
+                if not title: continue
+                items.append({"rank": i+1, "title": title, "label": d.get("Label", ""),
+                              "url": f"https://www.toutiao.com/trending/{d.get('ClusterId','')}/"})
+                with lock:
+                    seen = state["hot_seen"].setdefault(title, {"first": now, "count": 0, "best": 99})
+                seen["count"] += 1; seen["best"] = min(seen["best"], i+1); seen["last"] = now
+            with lock:
+                state["hot"] = items; state["hot_at"] = now
+                if len(state["hot_seen"]) > 2000:
+                    state["hot_seen"] = dict(list(state["hot_seen"].items())[-1000:])
+            log("hot", f"头条热榜更新 {len(items)} 条，榜首：{items[0]['title'] if items else '-'}")
+        except Exception as e:
+            log("hot-err", type(e).__name__)
+        time.sleep(1800)
+
 PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>卡卡工具箱</title>
@@ -64,6 +91,7 @@ let h='<div class=card><small>启动于 '+d.started+' · 每5分钟检查一次<
 for(const c of Object.values(d.checks)){h+='<div class=card><b>'+c.name+'</b> '+
 (c.ok?'<span class=ok>● 在线</span>':'<span class=bad>● 异常</span>')+
 '<br><small>'+c.url+' · '+(c.code||c.err||'')+' · '+c.ms+'ms · '+c.at+'</small></div>'}
+h+='<div class=card><b>🔥 头条热榜</b> <small>'+(d.hot_at||'')+' 每30分钟更新</small><br>'+(d.hot||[]).slice(0,20).map(x=>'<small>'+x.rank+'. <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.title+'</a></small>').join('<br>')+'</div>';
 h+='<div class=card><b>最近事件</b><br>'+(d.hooks.slice(-10).reverse().map(x=>'<small>'+x.t+' ['+x.kind+'] '+x.msg+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 document.getElementById('app').innerHTML=h}
 load();setInterval(load,30000)
@@ -82,6 +110,10 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/api/status":
             with lock: snap = json.loads(json.dumps(state))
             self._send(200, json.dumps(snap, ensure_ascii=False))
+        elif self.path == "/api/hot":
+            with lock: snap = {"at": state.get("hot_at"), "hot": state["hot"],
+                               "persistent": sorted(state["hot_seen"].items(), key=lambda kv: -kv[1]["count"])[:30]}
+            self._send(200, json.dumps(snap, ensure_ascii=False))
         else:
             self._send(404, json.dumps({"err": "not found"}))
     def do_POST(self):
@@ -96,6 +128,7 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=monitor_loop, daemon=True).start()
+    threading.Thread(target=hot_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "3001"))
     log("boot", f"toolbox started on {port}")
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
