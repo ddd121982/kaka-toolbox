@@ -196,16 +196,61 @@ def priceai_loop():
             log("priceai-err", type(e).__name__)
         time.sleep(600)
 
-AI_KW = ["chatgpt","claude","gemini","codex","openai","anthropic","api","token","ai额度","ai会员","ai模型","ai工具","ai studio","qoder","cursor","copilot","deepseek","kimi","豆包","通义","智谱","免费额度","额度重置","llm","大模型","编程 agent","编码agent"]
+AI_KW = ["chatgpt","claude","gemini","codex","openai","anthropic","api","token","ai额度","ai会员","ai模型","ai工具","ai studio","qoder","cursor","copilot","deepseek","kimi","豆包","通义","智谱","免费额度","额度重置","llm","大模型","编程 agent","编码agent","free credit","free tier","free plan","credits"]
+AI_KW_BROAD = AI_KW + ["免费","额度","会员","pro","token"]
+# 链接型聚合源: (src名, 首页, 详情链接路径特征, 每源上限)
+WELFARE_SOURCES = [
+    ("yangmaogo", "https://yangmaogo.cloud/", "/leads/", 10),
+    ("aifree", "https://aifree.dev/", "/offer/", 8),
+    ("freetokens", "https://freetokens.custats.info/", "offers/", 8),
+]
+def _fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return r.read().decode("utf-8", "replace")
+def _sig(title):
+    t = title.lower()
+    words = set(re.findall(r"[a-z][a-z0-9.+-]{2,}", t))
+    nums = set(re.findall(r"\d+(?:\.\d+)?[万亿mk]?", t))
+    cn = set(re.findall(r"[一-鿿]{2,4}", t))
+    return words | nums, cn
+def _is_dup(a, b):
+    wa, ca = _sig(a); wb, cb = _sig(b)
+    # 拉丁实体+数字高度重叠 = 同一福利
+    if wa and wb:
+        inter = len(wa & wb)
+        if inter >= 2 and inter / min(len(wa), len(wb)) >= 0.6:
+            return True
+        # 产品名(首个拉丁词)相同且共享一个数字
+        la = re.findall(r"[a-z][a-z0-9.+-]{2,}", a.lower())
+        lb = re.findall(r"[a-z][a-z0-9.+-]{2,}", b.lower())
+        na = set(re.findall(r"\d+(?:\.\d+)?", a)); nb = set(re.findall(r"\d+(?:\.\d+)?", b))
+        if la and lb and la[0] == lb[0] and na & nb:
+            return True
+    # 中文标题近重复
+    if ca and cb and len(ca & cb) / min(len(ca), len(cb)) >= 0.75:
+        return True
+    return False
+def _dedupe(items):
+    kept = []
+    for it in items:
+        hit = None
+        for k in kept:
+            if _is_dup(it["title"], k["title"]):
+                hit = k; break
+        if hit is None:
+            kept.append(it)
+        elif len(it["title"]) > len(hit["title"]) + 20:
+            hit.update(it)  # 信息更全的覆盖,保留位置
+    return kept
 def welfare_loop():
     seen = set()
     first = True
     while True:
         items = []
+        now = datetime.now(CST).strftime("%Y年%m月%d日 %H:%M CST")
         try:
-            req = urllib.request.Request("https://wool.exskill.com/zh/", headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=25) as r:
-                page = r.read().decode("utf-8", "replace")
+            page = _fetch("https://wool.exskill.com/zh/")
             text = re.sub(r"<script.*?</script>", "", page, flags=re.S)
             text = re.sub(r"<style.*?</style>", "", text, flags=re.S)
             text = _html.unescape(re.sub(r"<[^>]+>", "\n", text))
@@ -215,9 +260,35 @@ def welfare_loop():
                     title = lines[i+1][:220]
                     if any(k in title.lower() for k in AI_KW):
                         url = lines[i+2] if i+2 < len(lines) and lines[i+2].startswith("http") else ""
-                        items.append({"src": "exskill", "title": title, "at": l.replace("首次抓到 ", ""), "url": url})
+                        if sum(1 for x in items if x["src"] == "exskill") < 15:
+                            items.append({"src": "exskill", "title": title, "at": l.replace("首次抓到 ", ""), "url": url})
         except Exception as e:
             log("welfare-err", "exskill " + type(e).__name__)
+        for src_name, home, marker, cap in WELFARE_SOURCES:
+            try:
+                page = _fetch(home)
+                got = 0
+                seen_href = set()
+                for href, inner in re.findall(r'href="([^"]+)"[^>]*>(.*?)</a>', page, re.S):
+                    if marker not in href or href in seen_href or "#" in href:
+                        continue
+                    seen_href.add(href)
+                    title = _html.unescape(re.sub(r"<[^>]+>", " ", inner))
+                    title = re.sub(r"\s+", " ", title).strip()
+                    # freetokens 链接文本含分类前缀,截掉
+                    title = re.sub(r"^(API providers|Coding|Image|Voice|Video|Ambassador|Startup programs|Student|OSS program)\s+(under review\s+)?", "", title)
+                    if len(title) < 12:  # freetokens 链接文本是 Details,标题在 slug 里
+                        slug = href.rstrip("/").split("/")[-1].replace(".html", "")
+                        title = slug.replace("-", " ").title()
+                    if len(title) < 12 or not any(k in title.lower() for k in AI_KW_BROAD):
+                        continue
+                    url = href if href.startswith("http") else home.rstrip("/") + "/" + href.lstrip("/")
+                    items.append({"src": src_name, "title": title[:220], "at": now, "url": url})
+                    got += 1
+                    if got >= cap:
+                        break
+            except Exception as e:
+                log("welfare-err", src_name + " " + type(e).__name__)
         try:
             req = urllib.request.Request("https://linux.do/c/welfare/36.json", headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
             with urllib.request.urlopen(req, timeout=25) as r:
@@ -228,18 +299,17 @@ def welfare_loop():
                     items.append({"src": "linuxdo", "title": title[:220], "at": t.get("created_at", ""), "url": "https://linux.do/t/" + str(t.get("id"))})
         except Exception as e:
             log("welfare-err", "linuxdo " + type(e).__name__)
-        # dedupe by title prefix
-        uniq = {}
+        items = _dedupe(items)[:30]
+        def key(it):
+            w, _ = _sig(it["title"])
+            return "|".join(sorted(w)) or it["title"][:60]
+        new = [it for it in items if key(it) not in seen]
         for it in items:
-            uniq[it["title"][:60]] = it
-        items = list(uniq.values())[:20]
-        new = [it for it in items if it["title"][:60] not in seen]
-        for it in items:
-            seen.add(it["title"][:60])
+            seen.add(key(it))
         with lock:
             state["welfare"] = items
             state["welfare_at"] = datetime.now(CST).isoformat(timespec="seconds")
-            state["welfare_seen"] = list(seen)[-200:]
+            state["welfare_seen"] = list(seen)[-300:]
         if not first:
             for it in new[:5]:
                 log("ai-welfare", f"[{it['src']}] {it['title']} {it.get('url','')}")
@@ -266,7 +336,7 @@ h+='<div class=card><b>📈 基金净值</b> <small>'+(d.funds_at||'')+'</small>
 h+='<div class=card><b>💰 make.fun 免费任务</b> <small>'+(d.makefun_at||'')+'</small><br>'+(d.makefun||[]).slice(0,10).map(x=>'<small>$'+x.reward+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.title+'</a> · '+x.subs+'交 · 截止'+(x.deadline||'').slice(0,10)+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>🐙 GitHub Muse 新项目(7天)</b> <small>'+(d.github_at||'')+'</small><br>'+(d.github||[]).map(x=>'<small>★'+x.stars+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.name+'</a> '+x.desc+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>🏷 GPT试用号盯价</b> <small>'+((d.priceai||{}).at||'')+' 目标≤¥6 已排除商品风险</small><br>'+(((d.priceai||{}).top||[]).map(x=>'<small>¥'+x.price+' 库存'+x.stock+' '+x.desc+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
-h+='<div class=card><b>🐑 AI福利哨兵</b> <small>'+(d.welfare_at||'')+' 每小时抓exskill+linuxdo 只留AI相关</small><br>'+((d.welfare||[]).map(x=>'<small>['+x.src+'] '+x.title+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
+h+='<div class=card><b>🐑 AI福利哨兵</b> <small>'+(d.welfare_at||'')+' 每小时抓exskill+羊毛Go+aifree+freetokens+linuxdo 跨源去重 只留AI相关</small><br>'+((d.welfare||[]).map(x=>'<small>['+x.src+'] '+x.title+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 h+='<div class=card><b>最近事件</b><br>'+(d.hooks.slice(-10).reverse().map(x=>'<small>'+x.t+' ['+x.kind+'] '+x.msg+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 document.getElementById('app').innerHTML=h}
 load();setInterval(load,30000)
