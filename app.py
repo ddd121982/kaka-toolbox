@@ -13,7 +13,7 @@ TARGETS = [
     {"name": "make.fun", "url": "https://make.fun"},
     {"name": "GitHub", "url": "https://github.com/ddd121982"},
 ]
-state = {"started": datetime.now(CST).isoformat(timespec="seconds"), "checks": {}, "hooks": [], "hot": [], "hot_seen": {}, "weather": {}, "funds": {}, "makefun": [], "github": [], "priceai": {}}
+state = {"started": datetime.now(CST).isoformat(timespec="seconds"), "checks": {}, "hooks": [], "hot": [], "hot_seen": {}, "weather": {}, "funds": {}, "makefun": [], "github": [], "priceai": {}, "welfare": [], "welfare_seen": []}
 lock = threading.Lock()
 
 def log(kind, msg):
@@ -196,6 +196,56 @@ def priceai_loop():
             log("priceai-err", type(e).__name__)
         time.sleep(600)
 
+AI_KW = ["chatgpt","claude","gemini","codex","openai","anthropic","api","token","ai额度","ai会员","ai模型","ai工具","ai studio","qoder","cursor","copilot","deepseek","kimi","豆包","通义","智谱","免费额度","额度重置","llm","大模型","编程 agent","编码agent"]
+def welfare_loop():
+    seen = set()
+    first = True
+    while True:
+        items = []
+        try:
+            req = urllib.request.Request("https://wool.exskill.com/zh/", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                page = r.read().decode("utf-8", "replace")
+            text = re.sub(r"<script.*?</script>", "", page, flags=re.S)
+            text = re.sub(r"<style.*?</style>", "", text, flags=re.S)
+            text = _html.unescape(re.sub(r"<[^>]+>", "\n", text))
+            lines = [l.strip() for l in text.splitlines() if len(l.strip()) > 8]
+            for i, l in enumerate(lines):
+                if l.startswith("首次抓到") and i + 1 < len(lines):
+                    title = lines[i+1][:220]
+                    if any(k in title.lower() for k in AI_KW):
+                        items.append({"src": "exskill", "title": title, "at": l.replace("首次抓到 ", "")})
+        except Exception as e:
+            log("welfare-err", "exskill " + type(e).__name__)
+        try:
+            req = urllib.request.Request("https://linux.do/c/welfare/36.json", headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            for t in data.get("topic_list", {}).get("topics", [])[:30]:
+                title = t.get("title", "")
+                if any(k in title.lower() for k in AI_KW):
+                    items.append({"src": "linuxdo", "title": title[:220], "at": t.get("created_at", ""), "url": "https://linux.do/t/" + str(t.get("id"))})
+        except Exception as e:
+            log("welfare-err", "linuxdo " + type(e).__name__)
+        # dedupe by title prefix
+        uniq = {}
+        for it in items:
+            uniq[it["title"][:60]] = it
+        items = list(uniq.values())[:20]
+        new = [it for it in items if it["title"][:60] not in seen]
+        for it in items:
+            seen.add(it["title"][:60])
+        with lock:
+            state["welfare"] = items
+            state["welfare_at"] = datetime.now(CST).isoformat(timespec="seconds")
+            state["welfare_seen"] = list(seen)[-200:]
+        if not first:
+            for it in new[:5]:
+                log("ai-welfare", f"[{it['src']}] {it['title']}")
+        first = False
+        time.sleep(3600)
+
+
 PAGE = """<!doctype html><html lang=zh><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>卡卡工具箱</title>
@@ -215,6 +265,7 @@ h+='<div class=card><b>📈 基金净值</b> <small>'+(d.funds_at||'')+'</small>
 h+='<div class=card><b>💰 make.fun 免费任务</b> <small>'+(d.makefun_at||'')+'</small><br>'+(d.makefun||[]).slice(0,10).map(x=>'<small>$'+x.reward+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.title+'</a> · '+x.subs+'交 · 截止'+(x.deadline||'').slice(0,10)+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>🐙 GitHub Muse 新项目(7天)</b> <small>'+(d.github_at||'')+'</small><br>'+(d.github||[]).map(x=>'<small>★'+x.stars+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.name+'</a> '+x.desc+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>🏷 GPT试用号盯价</b> <small>'+((d.priceai||{}).at||'')+' 目标≤¥6 已排除商品风险</small><br>'+(((d.priceai||{}).top||[]).map(x=>'<small>¥'+x.price+' 库存'+x.stock+' '+x.desc+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
+h+='<div class=card><b>🐑 AI福利哨兵</b> <small>'+(d.welfare_at||'')+' 每小时抓exskill+linuxdo 只留AI相关</small><br>'+((d.welfare||[]).map(x=>'<small>['+x.src+'] '+x.title+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 h+='<div class=card><b>最近事件</b><br>'+(d.hooks.slice(-10).reverse().map(x=>'<small>'+x.t+' ['+x.kind+'] '+x.msg+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 document.getElementById('app').innerHTML=h}
 load();setInterval(load,30000)
@@ -257,6 +308,7 @@ if __name__ == "__main__":
     threading.Thread(target=makefun_loop, daemon=True).start()
     threading.Thread(target=fund_loop, daemon=True).start()
     threading.Thread(target=weather_loop, daemon=True).start()
+    threading.Thread(target=welfare_loop, daemon=True).start()
     port = int(os.environ.get("PORT", "3001"))
     log("boot", f"toolbox started on {port}")
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
