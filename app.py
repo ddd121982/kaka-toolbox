@@ -214,7 +214,8 @@ def welfare_loop():
                 if l.startswith("首次抓到") and i + 1 < len(lines):
                     title = lines[i+1][:220]
                     if any(k in title.lower() for k in AI_KW):
-                        items.append({"src": "exskill", "title": title, "at": l.replace("首次抓到 ", "")})
+                        url = lines[i+2] if i+2 < len(lines) and lines[i+2].startswith("http") else ""
+                        items.append({"src": "exskill", "title": title, "at": l.replace("首次抓到 ", ""), "url": url})
         except Exception as e:
             log("welfare-err", "exskill " + type(e).__name__)
         try:
@@ -241,7 +242,7 @@ def welfare_loop():
             state["welfare_seen"] = list(seen)[-200:]
         if not first:
             for it in new[:5]:
-                log("ai-welfare", f"[{it['src']}] {it['title']}")
+                log("ai-welfare", f"[{it['src']}] {it['title']} {it.get('url','')}")
         first = False
         time.sleep(3600)
 
