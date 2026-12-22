@@ -243,6 +243,62 @@ def _dedupe(items):
         elif len(it["title"]) > len(hit["title"]) + 20:
             hit.update(it)  # 信息更全的覆盖,保留位置
     return kept
+PERQ_CATS = {"llm api", "agents/automation", "cloud/gpu", "voice/audio", "image/video", "dev tools"}
+def _fetch_perq(now):
+    # Perq 官方搜索API(免key): 最新+免申请, 客户端再按类目过滤掉数据库/可观测等非AI额度
+    d = fetch_json("https://perq.sh/api/search?q=&sort=newest&no_application=true&limit=40",
+                   {"User-Agent": "kaka-toolbox/1.0"})
+    out = []
+    for r in d.get("results", []):
+        if r.get("status") != "live":
+            continue
+        if (r.get("category") or "").lower() not in PERQ_CATS:
+            continue
+        title = f"{r.get('vendor','')}: {r.get('credit_value') or ''}".strip(" :")
+        if len(title) < 12:
+            continue
+        out.append({"src": "perq", "title": title[:220],
+                    "at": r.get("first_seen") or now, "url": r.get("perq_url") or ""})
+        if len(out) >= 10:
+            break
+    return out
+TOKENMOST_TYPES = ("注册赠送", "限时活动", "免费模型", "长期免费", "长期活动", "学生通道", "订阅赠送")
+def _fetch_tokenmost(now):
+    # TokenMost RSS: 按pubDate倒序, 只留免费类(排除付费折扣/长期低价/情报/避雷)
+    from email.utils import parsedate_to_datetime
+    page = _fetch("https://tokenmost.com/rss.xml")
+    rows = []
+    for it in re.findall(r"<item>(.*?)</item>", page, re.S):
+        def g(tag):
+            m = re.search(rf"<{tag}>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{tag}>", it, re.S)
+            return _html.unescape(m.group(1)).strip() if m else ""
+        title, url, desc = g("title"), g("link"), g("description")
+        if not desc.startswith(TOKENMOST_TYPES):
+            continue
+        if len(title) < 12 or not any(k in title.lower() for k in AI_KW_BROAD):
+            continue
+        try:
+            ts = parsedate_to_datetime(g("pubDate")).timestamp()
+        except Exception:
+            ts = 0
+        rows.append((ts, {"src": "tokenmost", "title": title[:220], "at": g("pubDate") or now, "url": url}))
+    rows.sort(key=lambda x: -x[0])  # 稳定排序: 同日保持feed原序
+    return [r[1] for r in rows[:10]]
+# 清单30条按源配额, 保证新源进得来、旧源不被挤没; 配额不满用剩余条目按原序补
+WELFARE_QUOTA = {"exskill": 9, "yangmaogo": 6, "aifree": 4, "freetokens": 3, "perq": 4, "tokenmost": 4}
+def _quota_cap(items, total=30):
+    kept, rest, counts = [], [], {}
+    for it in items:
+        q = WELFARE_QUOTA.get(it["src"], 0)
+        if counts.get(it["src"], 0) < q:
+            kept.append(it); counts[it["src"]] = counts.get(it["src"], 0) + 1
+        else:
+            rest.append(it)
+    for it in rest:
+        if len(kept) >= total:
+            break
+        kept.append(it)
+    return kept[:total]
 def welfare_loop():
     seen = set()
     first = True
@@ -299,7 +355,12 @@ def welfare_loop():
                     items.append({"src": "linuxdo", "title": title[:220], "at": t.get("created_at", ""), "url": "https://linux.do/t/" + str(t.get("id"))})
         except Exception as e:
             log("welfare-err", "linuxdo " + type(e).__name__)
-        items = _dedupe(items)[:30]
+        for src_name, fn in (("perq", _fetch_perq), ("tokenmost", _fetch_tokenmost)):
+            try:
+                items.extend(fn(now))
+            except Exception as e:
+                log("welfare-err", src_name + " " + type(e).__name__)
+        items = _quota_cap(_dedupe(items))
         def key(it):
             w, _ = _sig(it["title"])
             return "|".join(sorted(w)) or it["title"][:60]
@@ -336,7 +397,7 @@ h+='<div class=card><b>📈 基金净值</b> <small>'+(d.funds_at||'')+'</small>
 h+='<div class=card><b>💰 make.fun 免费任务</b> <small>'+(d.makefun_at||'')+'</small><br>'+(d.makefun||[]).slice(0,10).map(x=>'<small>$'+x.reward+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.title+'</a> · '+x.subs+'交 · 截止'+(x.deadline||'').slice(0,10)+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>🐙 GitHub Muse 新项目(7天)</b> <small>'+(d.github_at||'')+'</small><br>'+(d.github||[]).map(x=>'<small>★'+x.stars+' <a style="color:#93c5fd" href="'+x.url+'" target=_blank>'+x.name+'</a> '+x.desc+'</small>').join('<br>')+'</div>';
 h+='<div class=card><b>🏷 GPT试用号盯价</b> <small>'+((d.priceai||{}).at||'')+' 目标≤¥6 已排除商品风险</small><br>'+(((d.priceai||{}).top||[]).map(x=>'<small>¥'+x.price+' 库存'+x.stock+' '+x.desc+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
-h+='<div class=card><b>🐑 AI福利哨兵</b> <small>'+(d.welfare_at||'')+' 每小时抓exskill+羊毛Go+aifree+freetokens+linuxdo 跨源去重 只留AI相关</small><br>'+((d.welfare||[]).map(x=>'<small>['+x.src+'] '+x.title+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
+h+='<div class=card><b>🐑 AI福利哨兵</b> <small>'+(d.welfare_at||'')+' 每小时抓exskill+羊毛Go+aifree+freetokens+Perq+TokenMost+linuxdo 跨源去重 只留AI相关</small><br>'+((d.welfare||[]).map(x=>'<small>['+x.src+'] '+x.title+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 h+='<div class=card><b>最近事件</b><br>'+(d.hooks.slice(-10).reverse().map(x=>'<small>'+x.t+' ['+x.kind+'] '+x.msg+'</small>').join('<br>')||'<small>暂无</small>')+'</div>';
 document.getElementById('app').innerHTML=h}
 load();setInterval(load,30000)
